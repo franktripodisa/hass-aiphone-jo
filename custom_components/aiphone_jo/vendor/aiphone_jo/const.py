@@ -93,6 +93,8 @@ class Mid:
 # Result codes of the signaling family reuse the SIP table (PROTOCOL.md §12ter).
 RSLT_OK: Final = 200
 RSLT_BUSY: Final = 486
+# Refused around a ring (seen on a JO-1MDW).
+RSLT_UNAVAILABLE: Final = 480
 RSLT_DECLINE: Final = 603
 # Disconnect reason 16: normal termination.
 DISCONNECT_REASON_NORMAL: Final = 16

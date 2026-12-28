@@ -234,7 +234,8 @@
               "ring_snapshot_failed": "Échec de l'image du visiteur",
               "camera_failed": "Échec de la caméra",
               "call_failed": "Échec de l'appel",
-              "command_failed": "Échec de la commande"
+              "command_failed": "Échec de la commande",
+              "possible_ring": "Appel possible"
             }
           },
           "message": {

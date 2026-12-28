@@ -479,6 +479,8 @@ class Go2RtcBridge:
         # Last offer pushed into each stream: what it held, when it was
         # received and answered. Reported when no video follows.
         self._ingests: dict[str, tuple[str, float, float]] = {}
+        # Microphone source the relay stream was created with.
+        self._relay_talk: str | None = None
 
     def _url(self, path: str, **query: str | list[str]) -> str:
         params = "&".join(
@@ -579,12 +581,21 @@ class Go2RtcBridge:
             raise Go2RtcError("No server information")
         return isinstance(info.get("rtsp"), dict)
 
-    async def async_ensure_relay(self) -> None:
+    async def async_ensure_relay(self, talk: str | None = None) -> None:
         """Create the relay stream read by the viewers if it does not exist yet.
 
-        An existing stream is never replaced: its viewers would be orphaned.
+        ``talk`` is the source that takes the microphone of its viewers. An
+        existing stream is never replaced, as its viewers would be orphaned,
+        except once by each run with ``talk``: a stream left by the previous
+        run has no viewer, and its source is gone.
         """
-        await self._create(self.relay, self.relay_source)
+        if talk is None:
+            await self._create(self.relay, self.relay_source)
+            return
+        if self._relay_talk == talk and await self._streams(self.relay) is not None:
+            return
+        await self.async_create_stream(self.relay, self.relay_source, talk)
+        self._relay_talk = talk
 
     async def async_ingest(self, offer: str, stream: str | None = None) -> str:
         """Push the relay's offer into the stream; return the answer for the relay."""

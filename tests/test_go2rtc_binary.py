@@ -27,7 +27,8 @@ from custom_components.aiphone_jo.go2rtc import (
     Go2RtcError,
     Go2RtcServer,
 )
-from custom_components.aiphone_jo.talk import TalkPath, TalkServer
+from custom_components.aiphone_jo.relay_publisher import RelayPublishers
+from custom_components.aiphone_jo.talk import LiveTalk, TalkPath, TalkServer
 
 aiortc = pytest.importorskip("aiortc")
 from aiortc import RTCPeerConnection, RTCRtpSender, RTCSessionDescription  # noqa: E402
@@ -481,3 +482,87 @@ async def test_talk_path_through_go2rtc(bridge: Go2RtcBridge) -> None:
         await server.async_stop()
         for name in (bridge.call_stream, station):
             await bridge.async_delete_stream(name)
+
+
+async def test_talk_path_of_the_live_view(bridge: Go2RtcBridge) -> None:
+    """A viewer's microphone goes out on the session's publisher connection.
+
+    Two peers play the station's side: the relay's video, and the receiver of
+    the publisher connection opened with the monitoring session.
+    """
+    publishers = RelayPublishers()
+    server = TalkServer()
+    await server.async_start()
+    talk = LiveTalk(server, publishers)
+    heard: list[tuple[int, float]] = []
+    stations: list[RTCPeerConnection] = []
+    readers: list[asyncio.Future[None]] = []
+
+    async def session(number: int) -> RTCPeerConnection:
+        publisher = publishers.create()
+        station = RTCPeerConnection()
+        stations.append(station)
+
+        @station.on("track")
+        def on_track(track: Any) -> None:
+            async def read() -> None:
+                with contextlib.suppress(Exception):
+                    while True:
+                        await track.recv()
+                        heard.append((number, time.monotonic()))
+
+            readers.append(asyncio.ensure_future(read()))
+
+        # aiortc wants a name with each ssrc, which the app's offer leaves out.
+        offer = re.sub(
+            r"(a=ssrc:\d+)\r\n", r"\1 cname:app\r\n", await publisher.offer()
+        )
+        await station.setRemoteDescription(RTCSessionDescription(offer, "offer"))
+        await station.setLocalDescription(await station.createAnswer())
+        await publisher.connect(station.localDescription.sdp)
+        return await _relay(bridge, bridge.stream)
+
+    async def count(number: int, wanted: int) -> None:
+        async with asyncio.timeout(20):
+            while sum(n == number for n, _ in heard) < wanted:
+                await asyncio.sleep(0.1)
+
+    await bridge.async_reset_stream()
+    await bridge.async_ensure_relay(talk.source)
+    relay = await session(1)
+    try:
+        await bridge.async_wait_video(15)
+        # Watching sends nothing to the station.
+        async with _viewer(bridge, bridge.relay) as received:
+            await _frames_after(received, 0, 20, count=5)
+            assert not heard
+            assert not publishers.talking
+        # The microphone does, and the viewer still sees and hears.
+        async with _viewer(bridge, bridge.relay, microphone=True) as received:
+            await count(1, 50)
+            await _frames_after(received, 0, 20, count=5)
+            assert received["audio"]
+            async with asyncio.timeout(20):
+                while (report := await talk.async_report())["voice_frames"] < 50:
+                    await asyncio.sleep(0.2)
+            assert report["opened"] and report["talking"]
+            # The station ends the session: the next one takes the voice over.
+            await relay.close()
+            await publishers.current.close()
+            relay = await session(2)
+            await count(2, 50)
+            async with asyncio.timeout(20):
+                while (await talk.async_report())["voice_frames"] < 50:
+                    await asyncio.sleep(0.2)
+        async with asyncio.timeout(10):
+            while publishers.talking:
+                await asyncio.sleep(0.1)
+        assert (await talk.async_report())["talking"] is False
+    finally:
+        await relay.close()
+        await publishers.current.close()
+        await talk.async_close()
+        await server.async_stop()
+        for station in stations:
+            await station.close()
+        await bridge.async_delete_stream(bridge.relay)

@@ -187,6 +187,18 @@ class RingEvent:
 
 
 @dataclass(frozen=True, slots=True)
+class PossibleRingEvent:
+    """A station probably rings without having told this client (no 23001).
+
+    Seen twice on a JO-1MDW: it ended a monitoring session after a few seconds
+    (23003, normally sent after 60 s), then refused new ones with RSLT 480, as
+    it does around a ring. Without a ``CID``, such a call can't be answered.
+    """
+
+    term_id: int
+
+
+@dataclass(frozen=True, slots=True)
 class CallUpdatedEvent:
     """The status of the current call changed.
 
@@ -309,6 +321,7 @@ class MessageEvent:
 AiphoneEvent = (
     ConnectionStateEvent
     | RingEvent
+    | PossibleRingEvent
     | CallUpdatedEvent
     | SessionEndedEvent
     | SessionRecordEvent

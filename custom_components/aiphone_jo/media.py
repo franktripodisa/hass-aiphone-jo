@@ -63,10 +63,11 @@ from .journal import (
     ViewerEntry,
 )
 from .probe import PacketProbe
-from .talk import SendOffer, TalkPath, TalkServer
+from .talk import LiveTalk, SendOffer, TalkPath, TalkServer
 from .vendor.aiphone_jo import (
     AiphoneEvent,
     AiphoneJoError,
+    CallUpdatedEvent,
     MessageEvent,
     ResponseTimeoutError,
     SessionEndedEvent,
@@ -92,6 +93,8 @@ MID_NAMES = {
 FOLLOWED_SESSIONS = 20
 
 VIDEO_TIMEOUT = 20.0
+# Session of a call whose video already plays while it is being answered.
+ANSWERING = object()
 # Seconds a new session gets for its first media. When the station's video
 # comes, the first packets reach go2rtc 1 to 4 seconds after its answer (4.7
 # seconds seen once, with a station slow to accept); in the sessions on
@@ -177,6 +180,10 @@ STATION_NO_ANSWER = (
 RETRY_DELAY = 30.0
 # A live view retries a busy station a few times: a session that is closing
 # frees it within seconds.
+# A visitor often rings again just after a call, and a JO-1MDW seems not to
+# announce a ring to the client that monitors it: no still image is taken then
+# (a live view still opens).
+QUIET_AFTER_CALL = 60.0
 LIVE_BUSY_RETRIES = 3
 LIVE_BUSY_DELAY = 3.0
 # After an output command, its session is kept this long: the next presses
@@ -229,6 +236,10 @@ class CameraMedia:
         self._talk_server: TalkServer | None = None
         self._talk: TalkPath | None = None
         self._last_talk: dict[str, Any] | None = None
+        # Talking from the live view, without any call.
+        self._live_talk: LiveTalk | None = None
+        # Waits for the video of a call that is being answered.
+        self._early: asyncio.Task[None] | None = None
         self._watch: asyncio.Task[None] | None = None
         self._stopper: asyncio.Task[None] | None = None
         self._continuous: bool | None = None
@@ -243,6 +254,8 @@ class CameraMedia:
         self._starting: tuple[int, bool] | None = None
         # When each station last refused a session or did not answer.
         self._refused: dict[int, float] = {}
+        # When the last call ended (monotonic).
+        self._call_over: float | None = None
         self._refused_timer: Callable[[], None] | None = None
         # Output commands being sent, and until when their session is kept.
         self._commands = 0
@@ -384,6 +397,9 @@ class CameraMedia:
             entry := self._followed.get(event.cid)
         ):
             entry.signal(f"ended by {event.by.value}")
+        elif isinstance(event, CallUpdatedEvent):
+            if not event.call.active:
+                self._call_over = time.monotonic()
 
     def _session_for(self, station_id: int) -> SessionEntry | None:
         """Journal entry of the session being started or renewed on the station."""
@@ -499,6 +515,12 @@ class CameraMedia:
         refused = self._refused.get(station_id)
         if refused is not None and time.monotonic() - refused < RETRY_DELAY:
             # The station refused a session or did not answer: let it rest.
+            return True
+        if (
+            cached is not None
+            and self._call_over is not None
+            and time.monotonic() - self._call_over < QUIET_AFTER_CALL
+        ):
             return True
         if self._command_hold():
             # Kept for the next output commands: other stations wait.
@@ -715,7 +737,7 @@ class CameraMedia:
             # station, as the image or the start of this one's live view.
             await bridge.async_reset_stream()
             if renew:
-                await bridge.async_ensure_relay()
+                await bridge.async_ensure_relay(await self._async_live_talk())
             live = client.live_monitor(negotiate, station.id, renew=renew)
             # While the station answers, this start is never interrupted: a
             # session it starts anyway would keep the station busy.
@@ -951,6 +973,9 @@ class CameraMedia:
         self._call_station = None
         await self._async_stop(cause="unload")
         await self._async_close_call_stream()
+        live_talk, self._live_talk = self._live_talk, None
+        if live_talk is not None:
+            await live_talk.async_close()
         server, self._talk_server = self._talk_server, None
         if server is not None:
             await server.async_stop()
@@ -980,7 +1005,13 @@ class CameraMedia:
             return await self._talk.voice.async_report()
         return self._last_talk
 
-    async def _async_open_talk(self, bridge: Go2RtcBridge) -> TalkPath | None:
+    async def async_live_talk_report(self) -> dict[str, Any] | None:
+        """Voice path of the live view (None until one was opened)."""
+        if self._live_talk is None:
+            return None
+        return await self._live_talk.async_report()
+
+    async def _async_talk_server(self) -> TalkServer | None:
         try:
             if self._talk_server is None:
                 server = TalkServer()
@@ -989,9 +1020,27 @@ class CameraMedia:
         except OSError as err:
             _LOGGER.warning("Talking is unavailable: %s", err)
             return None
-        return TalkPath(self._talk_server, bridge, bridge.call_stream)
+        return self._talk_server
 
-    async def async_call_negotiator(self) -> Callable[[str], Awaitable[str]]:
+    async def _async_open_talk(self, bridge: Go2RtcBridge) -> TalkPath | None:
+        server = await self._async_talk_server()
+        return TalkPath(server, bridge, bridge.call_stream) if server else None
+
+    async def _async_live_talk(self) -> str | None:
+        """Source taking the microphone of the live view's viewers, if enabled."""
+        publishers = getattr(self._runtime, "publishers", None)
+        if not self.talk_enabled or publishers is None:
+            return None
+        if self._live_talk is None:
+            server = await self._async_talk_server()
+            if server is None:
+                return None
+            self._live_talk = LiveTalk(server, publishers)
+        return self._live_talk.source
+
+    async def async_call_negotiator(
+        self, station_id: int | None = None
+    ) -> Callable[[str], Awaitable[str]]:
         """Create the call stream for an answered call; returns its SDP negotiator."""
         bridge = self._bridge
         if not self.available or bridge is None:
@@ -1006,9 +1055,31 @@ class CameraMedia:
         await bridge.async_create_stream(stream, *sources)
 
         async def negotiate(offer: str) -> str:
-            return await bridge.async_ingest(offer, stream)
+            answer = await bridge.async_ingest(offer, stream)
+            self._early = self._runtime.entry.async_create_background_task(
+                self._hass,
+                self._async_show_early(stream, station_id),
+                f"{DOMAIN} call video",
+            )
+            return answer
 
         return negotiate
+
+    async def _async_show_early(self, stream: str, station_id: int | None) -> None:
+        """Show the visitor while the station still handles our answer.
+
+        A JO-1MDW takes up to ten seconds after the ring to accept an answer,
+        but sends its video meanwhile.
+        """
+        bridge = self._bridge
+        assert bridge is not None
+        try:
+            await bridge.async_wait_video(VIDEO_TIMEOUT, stream=stream)
+        except Go2RtcError as err:
+            _LOGGER.debug("No video before the call was accepted: %s", err)
+            return
+        if self._call_stream == stream and self._call_session is None:
+            self.async_attach_call(ANSWERING, station_id)
 
     def async_attach_call(self, session: Any, station_id: int | None = None) -> None:
         """The call stream is fed by an answered call of the station."""
@@ -1016,7 +1087,13 @@ class CameraMedia:
         self._call_station = station_id
         self.async_notify()
 
+    def _cancel_early(self) -> None:
+        early, self._early = self._early, None
+        if early is not None:
+            early.cancel()
+
     async def _async_close_call_stream(self) -> None:
+        self._cancel_early()
         talk, self._talk = self._talk, None
         if talk is not None:
             await talk.async_close()
@@ -1029,6 +1106,8 @@ class CameraMedia:
 
     async def async_end_call(self) -> None:
         """The call ended (or could not be answered): close its stream."""
+        # First: it must not show a call that is being closed.
+        self._cancel_early()
         if self._call_session is not None:
             self._call_session = None
             self._call_station = None

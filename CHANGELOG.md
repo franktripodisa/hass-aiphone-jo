@@ -2,6 +2,28 @@
 
 All notable changes to this integration.
 
+## 0.4.31
+
+- Modified copy, not an upstream release: the camera shows the visitor as soon
+  as the call's video arrives, while the station still handles our answer (it
+  takes up to ten seconds after the ring to accept one).
+- Answering no longer waits for the station's confirmation (25001), which a
+  JO-1MDW often sends only 3 to 7 s after our answer: we pick up after 0.7 s.
+  If the station does not take that, we wait for it as before, then and for the
+  next calls. Not tested on a real station.
+- When the station names another phone first, our pick-up follows after 1 s
+  instead of 3 s if nobody took the call.
+- A ring that the station does not announce while Home Assistant shows its
+  picture is noticed: a picture cut short, then refused (480), fires the
+  **Problem** entity with `possible_ring`. No ring event is fired, as
+  automations may open a gate on one, and such a call can't be answered.
+- No still image is taken during the minute after a call, when a visitor is
+  likely to ring again. A live view still opens.
+- Talking without a ring: with **Talk to the visitor** enabled, the microphone
+  of the live view goes to the station over the connection that each monitoring
+  session already opens, as the official app does. Not tested on a real station.
+- Diagnostics: `live_talk` (packet counts of that voice path).
+
 ## 0.4.30
 
 - Modified copy, not an upstream release: our voice no longer waits for Home

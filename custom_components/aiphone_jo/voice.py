@@ -17,6 +17,7 @@ import contextlib
 import fractions
 import logging
 import time
+from collections.abc import Callable
 from typing import Any
 
 from aiortc import (
@@ -48,6 +49,8 @@ BUFFER_MAX = int(BYTES_PER_SECOND * 0.6)
 MAX_LATE = 0.2
 # The relay's answers complete ICE and DTLS in about 0.2 s.
 CONNECT_WAIT = 3.0
+# States of a connection that ended.
+GONE = ("failed", "closed")
 
 
 def _configuration() -> RTCConfiguration:
@@ -144,14 +147,18 @@ class VoiceTrack(MediaStreamTrack):
 class StationVoice:
     """Sends our voice to the station; receives the microphone from go2rtc."""
 
-    def __init__(self) -> None:
-        """Initialize."""
+    def __init__(self, feed: Callable[[bytes], None] | None = None) -> None:
+        """Initialize; ``feed`` gets the microphone instead of our own track."""
         self._created = time.monotonic()
         self._track = VoiceTrack()
+        self._feed = feed or self._track.feed
         self._station: RTCPeerConnection | None = None
         self._microphone: RTCPeerConnection | None = None
         self._reader: asyncio.Task[None] | None = None
         self._connected = asyncio.Event()
+        # Set while no microphone is connected (or about to be).
+        self._microphone_gone = asyncio.Event()
+        self._microphone_gone.set()
         self._closed = False
         self._packets: int | None = None
         self._reports: int | None = None
@@ -166,10 +173,12 @@ class StationVoice:
         def changed() -> None:
             self._note(f"{name} {pc.connectionState}")
             if pc is not self._station:
+                if pc is self._microphone and pc.connectionState in GONE:
+                    self._microphone_gone.set()
                 return
             if pc.connectionState == "connected":
                 self._connected.set()
-            elif pc.connectionState in ("failed", "closed") and not self._closed:
+            elif pc.connectionState in GONE and not self._closed:
                 _LOGGER.warning(
                     "The voice path to the station ended (%s) during the call",
                     pc.connectionState,
@@ -232,6 +241,7 @@ class StationVoice:
             raise ValueError("The call has ended")
         pc = RTCPeerConnection(_configuration())
         self._microphone = pc
+        self._microphone_gone.clear()
         self._follow(pc, "microphone")
 
         def on_track(track: MediaStreamTrack) -> None:
@@ -246,8 +256,17 @@ class StationVoice:
                 _release_at_once(transceiver.receiver)
             await pc.setLocalDescription(await pc.createAnswer())
         except Exception as err:
+            self._microphone_gone.set()
             raise ValueError(f"Unusable offer: {type(err).__name__}") from err
         return _one_fingerprint(pc.localDescription.sdp)
+
+    async def async_wait_microphone_gone(self) -> None:
+        """Return once go2rtc stopped delivering the microphone.
+
+        It closes its signaling as soon as the connection is open: only the
+        connection itself tells.
+        """
+        await self._microphone_gone.wait()
 
     async def _async_read(self, track: MediaStreamTrack) -> None:
         resampler = AudioResampler(format="s16", layout="mono", rate=SAMPLE_RATE)
@@ -259,7 +278,7 @@ class StationVoice:
                     heard = True
                     self._note("microphone audio")
                 for part in resampler.resample(frame):
-                    self._track.feed(bytes(part.planes[0])[: part.samples * 2])
+                    self._feed(bytes(part.planes[0])[: part.samples * 2])
 
     async def _async_drop_microphone(self) -> None:
         reader, self._reader = self._reader, None
@@ -268,6 +287,7 @@ class StationVoice:
             with contextlib.suppress(asyncio.CancelledError):
                 await reader
         pc, self._microphone = self._microphone, None
+        self._microphone_gone.set()
         if pc is not None:
             await pc.close()
 

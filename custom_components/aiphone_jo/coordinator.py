@@ -17,7 +17,7 @@ from .api import Station
 from .call import CallController
 from .const import CONF_STATION, DOMAIN
 from .go2rtc import Go2RtcError
-from .health import PROBLEM_COMMAND_FAILED, Health, describe
+from .health import PROBLEM_COMMAND_FAILED, PROBLEM_POSSIBLE_RING, Health, describe
 from .media import CameraMedia
 from .names import StationNamer
 from .relay_publisher import RelayPublishers
@@ -34,6 +34,7 @@ from .vendor.aiphone_jo import (
     IncomingCall,
     NotConnectedError,
     Output,
+    PossibleRingEvent,
     ResponseTimeoutError,
     RingEvent,
     StationBusyError,
@@ -154,6 +155,13 @@ class AiphoneJoRuntime:
             async_dispatcher_send(self.hass, signal_ring(entry_id), self.last_ring)
             async_dispatcher_send(self.hass, signal_update(entry_id))
             self.snapshots.async_handle_ring(event.call, self.last_ring.station)
+        elif isinstance(event, PossibleRingEvent):
+            # Never as a ring: automations may open a gate on a ring.
+            self.health.report(
+                PROBLEM_POSSIBLE_RING,
+                "The entrance station interrupted the picture and refuses it: "
+                "someone is probably ringing, but the station did not say so",
+            )
         elif isinstance(event, CallUpdatedEvent):
             answered_or_over = event.call.status is not CallStatus.RINGING
             if event.call is self._call and answered_or_over and self.ringing:

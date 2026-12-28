@@ -50,7 +50,7 @@ class FakeVoice:
     made: ClassVar[list[FakeVoice]] = []
     opens = True
 
-    def __init__(self) -> None:
+    def __init__(self, feed: object = None) -> None:
         self.answers: list[str] = []
         self.microphones: list[str] = []
         self.closed = False
@@ -351,6 +351,75 @@ async def test_two_way_audio_capability(
     component = hass.data["camera"]
     camera = component.get_entity(entity_id)
     assert camera.camera_entity_capabilities.two_way_audio
+
+
+async def test_visitor_shown_while_connecting(
+    hass: HomeAssistant,
+    talk_entry: MockConfigEntry,
+    client_holder: ClientHolder,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The camera shows the call before the station accepts our answer."""
+    accept = asyncio.Event()
+
+    async def connect(*args: object) -> bool:
+        await accept.wait()
+        return True
+
+    monkeypatch.setattr(FakeVoice, "async_connect", connect)
+    client = _client(client_holder)
+    await _ring(hass, client)
+    answering = hass.async_create_task(_press(hass, ANSWER))
+    media = talk_entry.runtime_data.media
+    await until(lambda: media.live_on(101))
+    camera = hass.states.get("camera.aiphone_jo_1mdw_camera")
+    assert camera.state == "streaming"
+    assert hass.states.get(CALL).state == "connecting"
+    accept.set()
+    await answering
+    assert hass.states.get(CALL).state == "talking"
+    assert media.live_on(101)
+    await _press(hass, HANG_UP)
+    assert not media.live
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_live_view_takes_the_microphone(
+    hass: HomeAssistant,
+    go2rtc: FakeGo2Rtc,
+    config_entry: MockConfigEntry,
+    client_holder: ClientHolder,
+    enabled: bool,
+) -> None:
+    """The viewers' stream has a microphone source, once talking is enabled."""
+    hass.config_entries.async_update_entry(
+        config_entry, options={CONF_CALL_ANSWERING: True, CONF_CALL_TALK: enabled}
+    )
+    assert await hass.config_entries.async_setup(config_entry.entry_id)
+    await hass.async_block_till_done()
+    media = config_entry.runtime_data.media
+    relay = f"aiphone_jo_{config_entry.entry_id}_live"
+    # Left by the previous run, with a source that is gone.
+    go2rtc.streams[relay] = ["ffmpeg:old", "webrtc:ws://127.0.0.1:1/talk/old"]
+    station = config_entry.runtime_data.camera_stations[0]
+    await media.async_acquire(station)
+    sources = go2rtc.streams[relay]
+    if not enabled:
+        assert sources == ["ffmpeg:old", "webrtc:ws://127.0.0.1:1/talk/old"]
+        assert await media.async_live_talk_report() is None
+        return
+    assert sources[0].startswith("ffmpeg:aiphone_jo_")
+    assert sources[1].startswith("webrtc:ws://127.0.0.1:")
+    assert not sources[1].endswith("/old")
+    # Later sessions keep the stream: it may have viewers.
+    await media.async_release()
+    await media.async_acquire(station)
+    assert go2rtc.streams[relay] == sources
+    assert (await media.async_live_talk_report())["opened"] is False
+    await hass.config_entries.async_unload(config_entry.entry_id)
+    async with aiohttp.ClientSession() as http:
+        with pytest.raises(aiohttp.ClientError):
+            await http.ws_connect(sources[1].removeprefix("webrtc:"))
 
 
 async def test_hang_up_while_connecting(

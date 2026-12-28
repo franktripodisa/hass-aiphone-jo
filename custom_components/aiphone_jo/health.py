@@ -46,6 +46,8 @@ PROBLEM_RING_SNAPSHOT_FAILED = "ring_snapshot_failed"
 PROBLEM_CAMERA_FAILED = "camera_failed"
 PROBLEM_CALL_FAILED = "call_failed"
 PROBLEM_COMMAND_FAILED = "command_failed"
+# Not a failure of ours: a ring the station did not announce.
+PROBLEM_POSSIBLE_RING = "possible_ring"
 PROBLEM_TYPES = (
     PROBLEM_CONNECTION_LOST,
     PROBLEM_CLOUD_UNREACHABLE,
@@ -55,6 +57,7 @@ PROBLEM_TYPES = (
     PROBLEM_CAMERA_FAILED,
     PROBLEM_CALL_FAILED,
     PROBLEM_COMMAND_FAILED,
+    PROBLEM_POSSIBLE_RING,
 )
 
 # Repairs, one per config entry.

@@ -104,5 +104,10 @@ view. Until then the station gets silence, as from the official app; the
 microphone arrives about half a second later. If the audio path cannot be opened, the call goes on without it and a
 warning is logged.
 
+Without a call, the microphone of the live view reaches the station too: the
+voice is sent from the moment the microphone is on until the live view closes.
+The station ends each monitoring session after about 60 seconds; the next one
+follows within a few seconds, with a short cut in picture and sound.
+
 This feature follows the official app's behaviour but has not been validated
 on real hardware yet. Please report how it behaves with your installation.

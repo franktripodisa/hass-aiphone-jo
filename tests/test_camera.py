@@ -7,6 +7,7 @@ import base64
 import logging
 import re
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -38,6 +39,8 @@ from custom_components.aiphone_jo.media import (
 from custom_components.aiphone_jo.probe import PacketProbe, ProbeUnavailable
 from custom_components.aiphone_jo.vendor.aiphone_jo import (
     AiphoneJoError,
+    CallStatus,
+    CallUpdatedEvent,
     MessageEvent,
     Output,
     PublisherError,
@@ -47,6 +50,9 @@ from custom_components.aiphone_jo.vendor.aiphone_jo import (
     SessionRecordEvent,
     SessionStatus,
     StationBusyError,
+)
+from custom_components.aiphone_jo.vendor.aiphone_jo.publisher import (
+    AiortcRelayPublisher,
 )
 
 from .conftest import ClientHolder, FakeClient, until
@@ -1745,7 +1751,7 @@ async def test_sessions_open_the_app_publisher_connection(
     """Each session opens its publisher connection first, kept in the journal."""
     client = _client(client_holder)
     factory = client.kwargs["publisher_factory"]
-    assert type(factory()).__name__ == "AiortcRelayPublisher"
+    assert isinstance(factory(), AiortcRelayPublisher)
     media = camera_entry.runtime_data.media
     client.publisher_trace = PUBLISHER_TRACE
     assert await _image(hass) == JPEG
@@ -1763,3 +1769,26 @@ async def test_sessions_open_the_app_publisher_connection(
     failed = media.journal[1]
     assert failed["result"] == "failed: PublisherError"
     assert failed["publisher"]["state"] == "failed"
+
+
+async def test_no_still_image_just_after_a_call(
+    hass: HomeAssistant,
+    camera_entry: MockConfigEntry,
+    client_holder: ClientHolder,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The visitor may ring again: a still image does not occupy the station."""
+    client = _client(client_holder)
+    await _image(hass)
+    _age_cache(camera_entry, 31)
+    call = SimpleNamespace(term_id=101, active=False, status=CallStatus.ENDED)
+    camera_entry.runtime_data.media.async_handle_event(
+        CallUpdatedEvent(call, None)  # type: ignore[arg-type]
+    )
+    assert await _image(hass) == JPEG
+    await _settle(hass)
+    assert len(client.lives) == 1
+    monkeypatch.setattr("custom_components.aiphone_jo.media.QUIET_AFTER_CALL", 0.0)
+    await _image(hass)
+    await _settle(hass)
+    assert len(client.lives) == 2

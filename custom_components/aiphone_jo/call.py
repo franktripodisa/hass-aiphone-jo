@@ -183,7 +183,7 @@ class CallController:
             client: Any = self._runtime.client
             self._set(CallState.CONNECTING)
             try:
-                negotiate = await media.async_call_negotiator()
+                negotiate = await media.async_call_negotiator(call.term_id)
                 if self.state is not CallState.CONNECTING:
                     # Hung up while the call stream was being prepared.
                     await media.async_end_call()

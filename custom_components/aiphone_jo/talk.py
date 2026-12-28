@@ -9,6 +9,8 @@ started when the call is answered), go2rtc dials it with an offer whose
 ``sendonly`` audio section carries the microphone, answered here, locally: the
 station gets a single ``ADD_SND_USER`` per call, however often go2rtc dials.
 
+The live view has its own path, without any call: see :class:`LiveTalk`.
+
 go2rtc must run on the same host as Home Assistant to reach this endpoint,
 which is the case for the go2rtc server run by Home Assistant.
 """
@@ -27,6 +29,7 @@ from typing import Any
 from aiohttp import WSMsgType, web
 
 from .go2rtc import Go2RtcBridge, Go2RtcError
+from .relay_publisher import RelayPublishers
 from .vendor.aiphone_jo import AiphoneJoError
 from .vendor.aiphone_jo.sdp import extract_section
 from .voice import StationVoice
@@ -148,7 +151,7 @@ class TalkServer:
 
     def __init__(self) -> None:
         """Initialize."""
-        self._paths: dict[str, TalkPath] = {}
+        self._paths: dict[str, MicrophonePath] = {}
         self._runner: web.AppRunner | None = None
         self._port: int | None = None
 
@@ -180,11 +183,11 @@ class TalkServer:
         """WebSocket URL of a talk path."""
         return f"ws://127.0.0.1:{self._port}/talk/{token}"
 
-    def register(self, path: TalkPath) -> None:
+    def register(self, path: MicrophonePath) -> None:
         """Accept dials for ``path``."""
         self._paths[path.token] = path
 
-    def unregister(self, path: TalkPath) -> None:
+    def unregister(self, path: MicrophonePath) -> None:
         """Refuse further dials for ``path``."""
         self._paths.pop(path.token, None)
 
@@ -195,48 +198,19 @@ class TalkServer:
         return await path.async_handle(request)
 
 
-class TalkPath:
-    """Talk path of one call, through its go2rtc call stream."""
+class MicrophonePath:
+    """Source dialled by go2rtc, which delivers a browser's microphone to it."""
 
-    def __init__(self, server: TalkServer, bridge: Go2RtcBridge, stream: str) -> None:
-        """Initialize and accept dials from go2rtc."""
+    voice: StationVoice
+
+    def __init__(self, server: TalkServer) -> None:
+        """Accept dials from go2rtc."""
         self._server = server
-        self._bridge = bridge
-        self._stream = stream
         self.token = secrets.token_urlsafe(16)
         self.source = f"webrtc:{server.url(self.token)}"
-        self.voice = StationVoice()
         self._closed = False
         self._lock = asyncio.Lock()
-        self._preload: asyncio.Task[None] | None = None
-        self.connected = False
         server.register(self)
-
-    async def async_talk(self, send_offer: SendOffer) -> None:
-        """Library callback while answering: open the talk path now.
-
-        Failures are logged: the call then goes on without talking.
-        """
-        try:
-            async with asyncio.timeout(TALK_TIMEOUT):
-                answer = await send_offer(await self.voice.async_offer())
-                if not await self.voice.async_connect(answer):
-                    _LOGGER.warning("The voice path to the station is slow to open")
-        except TimeoutError:
-            _LOGGER.warning("The talk path could not be opened in time")
-        except (OSError, ValueError, AiphoneJoError) as err:
-            _LOGGER.warning("Talk path negotiation failed: %s", type(err).__name__)
-        if not self._closed:
-            # Makes go2rtc dial the talk source now, as a microphone would.
-            self._preload = asyncio.create_task(self._async_preload())
-
-    async def _async_preload(self) -> None:
-        try:
-            await self._bridge.async_preload(self._stream, microphone=MICROPHONE_CODEC)
-        except Go2RtcError as err:
-            _LOGGER.warning("The microphone path did not connect: %s", err)
-        else:
-            self.connected = True
 
     async def async_handle(self, request: web.Request) -> web.WebSocketResponse:
         """go2rtc dialled the talk source: receive the microphone."""
@@ -300,6 +274,45 @@ class TalkPath:
         answer = await self.voice.async_microphone(section)
         return fill_rejected(offer, restore(answer))
 
+
+class TalkPath(MicrophonePath):
+    """Talk path of one call, through its go2rtc call stream."""
+
+    def __init__(self, server: TalkServer, bridge: Go2RtcBridge, stream: str) -> None:
+        """Initialize and accept dials from go2rtc."""
+        super().__init__(server)
+        self._bridge = bridge
+        self._stream = stream
+        self.voice = StationVoice()
+        self._preload: asyncio.Task[None] | None = None
+        self.connected = False
+
+    async def async_talk(self, send_offer: SendOffer) -> None:
+        """Library callback while answering: open the talk path now.
+
+        Failures are logged: the call then goes on without talking.
+        """
+        try:
+            async with asyncio.timeout(TALK_TIMEOUT):
+                answer = await send_offer(await self.voice.async_offer())
+                if not await self.voice.async_connect(answer):
+                    _LOGGER.warning("The voice path to the station is slow to open")
+        except TimeoutError:
+            _LOGGER.warning("The talk path could not be opened in time")
+        except (OSError, ValueError, AiphoneJoError) as err:
+            _LOGGER.warning("Talk path negotiation failed: %s", type(err).__name__)
+        if not self._closed:
+            # Makes go2rtc dial the talk source now, as a microphone would.
+            self._preload = asyncio.create_task(self._async_preload())
+
+    async def _async_preload(self) -> None:
+        try:
+            await self._bridge.async_preload(self._stream, microphone=MICROPHONE_CODEC)
+        except Go2RtcError as err:
+            _LOGGER.warning("The microphone path did not connect: %s", err)
+        else:
+            self.connected = True
+
     async def async_close(self) -> None:
         """Close the talk path (end of the call)."""
         self._server.unregister(self)
@@ -311,4 +324,68 @@ class TalkPath:
                 await preload
         with contextlib.suppress(Go2RtcError):
             await self._bridge.async_delete_preload(self._stream)
+        await self.voice.async_close()
+
+
+class LiveTalk(MicrophonePath):
+    """Talk path of the live view, without any call.
+
+    go2rtc only dials it when a viewer sends its microphone. The voice goes
+    over the publisher connection that each monitoring session opens, as the
+    official app's does; the next session takes over when one ends.
+    """
+
+    def __init__(self, server: TalkServer, publishers: RelayPublishers) -> None:
+        """Initialize and accept dials from go2rtc."""
+        super().__init__(server)
+        self._publishers = publishers
+        self.voice = StationVoice(publishers.feed)
+        self._dials = 0
+        self._packets: int | None = None
+        self._spoken = 0
+
+    async def async_handle(self, request: web.Request) -> web.WebSocketResponse:
+        """A viewer turned its microphone on: send its voice until it leaves."""
+        if not self._dials:
+            self.voice = StationVoice(self._publishers.feed)
+        self._dials += 1
+        self._publishers.talk(True)
+        try:
+            socket = await super().async_handle(request)
+            await self.voice.async_wait_microphone_gone()
+            return socket
+        finally:
+            self._dials -= 1
+            if not self._dials:
+                self._publishers.talk(False)
+                await self._async_count()
+                await self.voice.async_close()
+
+    async def _async_count(self) -> None:
+        current = self._publishers.current
+        if current is None or current.voice is None:
+            return
+        self._spoken = current.voice.voice_frames
+        packets = await current.async_packets()
+        if packets is not None:
+            self._packets = packets
+
+    async def async_report(self) -> dict[str, Any]:
+        """What the voice path did, for the diagnostics (no address)."""
+        await self._async_count()
+        current = self._publishers.current
+        return {
+            **await self.voice.async_report(),
+            "opened": current is not None and current.voice is not None,
+            "receipts": None,
+            "packets_sent": self._packets,
+            "voice_frames": self._spoken,
+            "talking": bool(self._dials),
+        }
+
+    async def async_close(self) -> None:
+        """Refuse further dials (unload)."""
+        self._server.unregister(self)
+        self._closed = True
+        self._publishers.talk(False)
         await self.voice.async_close()

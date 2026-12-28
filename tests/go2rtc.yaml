@@ -11,3 +11,7 @@ rtsp:
 webrtc:
   listen: ":18555/tcp"
   ice_servers: []
+streams:
+  card18200:
+    - rtsp://127.0.0.1:1/aiphone_jo
+preload:

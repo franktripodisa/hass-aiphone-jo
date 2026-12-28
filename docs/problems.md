@@ -15,7 +15,10 @@ Problems are not only logged, they are reported in Home Assistant:
   with `type`, `message`, `at`, `entry_id` and `device_id`. The types are
   `connection_lost`, `cloud_unreachable`, `auth_refused`,
   `ring_topic_refused`, `ring_snapshot_failed`, `camera_failed`,
-  `call_failed` and `command_failed`.
+  `call_failed`, `command_failed` and `possible_ring`: the station cut a
+  picture short and refuses a new one, so it probably rings without having
+  told Home Assistant. No ring event is fired, and such a call can't be
+  answered.
 - **Diagnostics:** they keep the recent connections, problems and the
   signaling of the last call.
 

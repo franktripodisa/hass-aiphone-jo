@@ -40,6 +40,7 @@ from .const import (
     MONITOR_REPLY_TIMEOUT,
     MQTT_REPLY_TIMEOUT,
     RSLT_BUSY,
+    RSLT_UNAVAILABLE,
     TERM_KIND_ENTRANCE_STATION,
     Mid,
 )
@@ -88,6 +89,7 @@ from .models import (
     LockStatus,
     MessageEvent,
     Output,
+    PossibleRingEvent,
     RingEvent,
     SessionEndedBy,
     SessionEndedEvent,
@@ -366,11 +368,24 @@ class MonitorSession(RelaySession):
         super().__init__(client, cid)
         self.term_id = term_id
         self.term_kind = term_kind
+        # Loop time of the station's agreement (24021 RSLT 200).
+        self.active_at: float | None = None
 
+
+# A station ends a monitoring session about 60 s after its start. Ended by it
+# before this, and refused (480) within the second delay: it probably rings.
+EARLY_MONITOR_END = 45.0
+EARLY_END_MEMORY = 20.0
 
 # Seconds left to another client named by the 25001 to pick up. When we pick up
 # ourselves, the station stops the ringing 0.7 s after the 25001.
-OTHER_PICK_UP_WAIT = 3.0
+OTHER_PICK_UP_WAIT = 1.0
+# A JO-1MDW often sends the 25001 only 3 to 7 s after our REPLY, yet accepted a
+# pick-up within 1.4 s when it had named another client. So we pick up without
+# waiting for it after this long; if the station does not take that, we go back
+# to waiting for the 25001, for this call and the next ones.
+EARLY_PICK_UP = 0.7
+EARLY_PICK_UP_GRACE = 1.0
 
 
 class CallSession(RelaySession):
@@ -394,6 +409,8 @@ class CallSession(RelaySession):
         # True when the 25001 named another client that did not pick up.
         self.disputed = False
         self._replied = False
+        # True once the station accepted our pick-up before its 25001.
+        self._picked_up = False
 
     def _require_active(self) -> None:
         if not self.active and not self.call.active:
@@ -435,7 +452,19 @@ class CallSession(RelaySession):
         """
         self._require_active()
         self._replied = True
-        reply = await self._signal(CallSignal.REPLY)
+        waiting = asyncio.ensure_future(self._signal(CallSignal.REPLY))
+        try:
+            if self._client.early_pick_up:
+                await asyncio.wait({waiting}, timeout=EARLY_PICK_UP)
+                if not waiting.done() and await self._pick_up_early(waiting):
+                    self._picked_up = True
+                    return None
+            reply = await waiting
+        finally:
+            if not waiting.done():
+                waiting.cancel()
+                with contextlib.suppress(asyncio.CancelledError, AiphoneJoError):
+                    await waiting
         if reply is not None:
             first = header(reply).get("PCLIID")
             if isinstance(first, str) and first:
@@ -443,6 +472,26 @@ class CallSession(RelaySession):
         if self.first_answer is False:
             await self._wait_other_pick_up()
         return reply
+
+    async def _pick_up_early(self, waiting: asyncio.Future[Message | None]) -> bool:
+        """Pick up before the 25001; True if the station accepted (24008)."""
+        started = asyncio.ensure_future(self.start())
+        try:
+            await asyncio.wait({started, waiting}, return_when=asyncio.FIRST_COMPLETED)
+            if not started.done():
+                # The 25001 came first: the answer to our pick-up should follow.
+                await asyncio.wait({started}, timeout=EARLY_PICK_UP_GRACE)
+            accepted = started.done() and started.result()
+        finally:
+            if not started.done():
+                started.cancel()
+                with contextlib.suppress(asyncio.CancelledError, AiphoneJoError):
+                    await started
+        if not accepted:
+            self._require_active()
+            self._client.early_pick_up = False
+            _LOGGER.warning("The station did not take a pick-up before its 25001: waiting for it")
+        return accepted
 
     async def _wait_other_pick_up(self) -> None:
         named = next(
@@ -471,6 +520,8 @@ class CallSession(RelaySession):
 
     async def start(self) -> bool:
         """``CALL_STA_REQ`` (23008, RSLT 200) -> 24008: pick up. Returns ``True`` if accepted."""
+        if self._picked_up:
+            return True
         reply = await self._signal(CallSignal.START)
         if reply is not None and _rslt(reply) in _SIGNAL_OK:
             self._client._set_call_status(self.call, CallStatus.TALKING)
@@ -663,6 +714,8 @@ class AiphoneJoClient:
         self._transport_factory = transport_factory
         self._auto_reconnect = auto_reconnect
         self._reply_timeout = reply_timeout
+        # Off once the station refused or ignored a pick-up before its 25001.
+        self.early_pick_up = True
         self._monitor_reply_timeout = monitor_reply_timeout
         self._ring_timeout = ring_timeout
         self._reconnect_delays = reconnect_delays or RECONNECT_DELAYS
@@ -676,6 +729,8 @@ class AiphoneJoClient:
         self._session_lock = asyncio.Lock()
         self._session: RelaySession | None = None
         self._call: IncomingCall | None = None
+        # Station and loop time of a monitoring session it ended early.
+        self._interrupted: tuple[int, float] | None = None
         self._call_timer: asyncio.TimerHandle | None = None
         self._background: set[asyncio.Task[Any]] = set()
         # Monitoring sessions opened by this client, by CID, with their
@@ -1124,11 +1179,28 @@ class AiphoneJoClient:
             )
             if result == RSLT_BUSY:
                 self._cleanup_unfinished("busy station")
+            if result == RSLT_UNAVAILABLE:
+                self._check_possible_ring(term_id)
             error = StationBusyError if result == RSLT_BUSY else CommandRejectedError
             raise error(f"MNT_REQ rejected (RSLT={result}).", mid=Mid.MONITOR_REP, rslt=result)
         session._update_correlation(reply)
         self._set_status(cid, SessionStatus.ACTIVE, cor_cli_id=session.cor_cli_id)
+        session.active_at = asyncio.get_running_loop().time()
+        self._interrupted = None
         return session
+
+    def _check_possible_ring(self, term_id: int) -> None:
+        """Report a ring the station did not announce (see PossibleRingEvent)."""
+        interrupted, self._interrupted = self._interrupted, None
+        if interrupted is None or interrupted[0] != term_id:
+            return
+        if asyncio.get_running_loop().time() - interrupted[1] > EARLY_END_MEMORY:
+            return
+        _LOGGER.warning(
+            "The station interrupted the picture, then refused it: it probably rings, "
+            "but sent no ring message"
+        )
+        self._emit(PossibleRingEvent(term_id))
 
     async def _connect_publisher(
         self, session: MonitorSession, publisher: RelayPublisher, reply: Message
@@ -1421,6 +1493,9 @@ class AiphoneJoClient:
         cor_cli_id = session.cor_cli_id
         if isinstance(session, MonitorSession):
             self._set_status(cid, SessionStatus.ENDED, "ended by the station")
+            now = asyncio.get_running_loop().time()
+            if session.active_at is not None and now - session.active_at < EARLY_MONITOR_END:
+                self._interrupted = (session.term_id, now)
         self._detach_session(session, SessionEndedBy.STATION)
         if isinstance(session, CallSession):
             self._end_call(session.call, CallStatus.ENDED, CallEndReason.ENDED_BY_STATION)
@@ -1444,9 +1519,13 @@ class AiphoneJoClient:
         mid, cid = str(head.get("MID")), head.get("CID")
         if mid == Mid.CALL_REQ:
             if not isinstance(cid, str) or not 0 < len(cid) <= 256:
+                _LOGGER.warning("Ring message without a usable CID ignored")
                 return
             if self._call and self._call.cid == cid:
+                if self._call.status not in ACTIVE_CALL_STATUSES:
+                    _LOGGER.warning("Ring message with the CID of the last call ignored")
                 return
+            self._interrupted = None
             new_call = IncomingCall(
                 cid=cid,
                 station_client_id=_text_or_empty(head.get("CLIID")),

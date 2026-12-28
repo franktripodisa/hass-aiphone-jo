@@ -36,6 +36,7 @@ from custom_components.aiphone_jo.vendor.aiphone_jo import (
     CloudCredentials,
     ConnectionStateEvent,
     Output,
+    PossibleRingEvent,
     ResponseTimeoutError,
     RoomInfo,
 )
@@ -349,6 +350,7 @@ async def test_single_station_ringing_keeps_last_image(
     config_entry: MockConfigEntry,
     client_holder: ClientHolder,
     hass_ws_client: Any,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """With the ringing station only, no session is opened during the ring."""
 
@@ -381,6 +383,7 @@ async def test_single_station_ringing_keeps_last_image(
     assert error["code"] == "station_ringing"
     assert len(client.lives) == 1
 
+    monkeypatch.setattr("custom_components.aiphone_jo.media.QUIET_AFTER_CALL", 0.0)
     call.status = CallStatus.CANCELLED
     client.emit(CallUpdatedEvent(call))
     await hass.async_block_till_done()
@@ -519,3 +522,21 @@ async def test_diagnostics_history(
     dumped = str(diagnostics)
     assert "example-station" not in dumped
     assert call.cid not in dumped
+
+
+async def test_possible_ring_is_a_problem_not_a_ring(
+    hass: HomeAssistant, loaded_entry: MockConfigEntry, client_holder: ClientHolder
+) -> None:
+    """A guess never fires the ring entity, which may open a gate."""
+    ring = next(e for e in hass.states.async_entity_ids("event") if e.endswith("ring"))
+    before = hass.states.get(ring)
+    assert before is not None
+    _client(client_holder).emit(PossibleRingEvent(101))
+    await hass.async_block_till_done()
+    state = hass.states.get(PROBLEM)
+    assert state is not None
+    assert state.attributes["event_type"] == "possible_ring"
+    after = hass.states.get(ring)
+    assert after is not None
+    assert after.state == before.state
+    assert not loaded_entry.runtime_data.ringing
