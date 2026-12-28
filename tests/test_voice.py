@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import fractions
+import threading
 import time
 from collections.abc import AsyncIterator, Callable
 
 import pytest
 from aiortc import RTCConfiguration, RTCPeerConnection, RTCSessionDescription
 from aiortc.mediastreams import MediaStreamError, MediaStreamTrack
-from av import AudioFrame
+from av import AudioFrame, CodecContext, Packet
 
 from custom_components.aiphone_jo import voice as voice_module
 from custom_components.aiphone_jo.vendor.aiphone_jo.sdp import media_sections
@@ -25,7 +26,13 @@ from custom_components.aiphone_jo.voice import (
 LOUD = (8000).to_bytes(2, "little", signed=True)
 
 
-def _loudest(frame: AudioFrame) -> int:
+def _loudest(frame: AudioFrame | Packet) -> int:
+    if isinstance(frame, Packet):
+        decoder = CodecContext.create("pcm_mulaw", "r")
+        decoder.sample_rate = 8000
+        decoder.layout = "mono"
+        assert frame.size == 160
+        [frame] = decoder.decode(Packet(bytes(frame)))
     data = bytes(frame.planes[0])[: frame.samples * 2]
     return max(abs(sample) for sample in memoryview(data).cast("h"))
 
@@ -131,7 +138,8 @@ async def test_track_plays_the_microphone_then_silence() -> None:
     track.feed(LOUD)
     count = BUFFER_START // FRAME_BYTES
     levels = [_loudest(await track.recv()) for _ in range(count + 1)]
-    assert levels == [8000] * count + [0]
+    assert all(7000 < level < 9000 for level in levels[:count])
+    assert levels[count] == 0
     assert track.voice_frames == count
 
 
@@ -142,7 +150,7 @@ async def test_track_does_not_build_up_delay() -> None:
     assert len(track._buffer) == BUFFER_MAX
     track.feed(LOUD * (BUFFER_START // 2))
     assert len(track._buffer) == BUFFER_START
-    assert _loudest(await track.recv()) == 8000
+    assert _loudest(await track.recv()) > 7000
 
 
 async def test_track_skips_after_a_stall() -> None:
@@ -228,3 +236,22 @@ async def test_no_microphone_after_the_call(voice: StationVoice) -> None:
     await voice.async_close()
     with pytest.raises(ValueError, match="ended"):
         await voice.async_microphone("v=0\r\n")
+
+
+async def test_busy_workers_do_not_hold_the_voice_back(
+    station: Station, voice: StationVoice
+) -> None:
+    """Our packets leave on time while Home Assistant's worker threads are busy."""
+    loop = asyncio.get_running_loop()
+    stop = threading.Event()
+    jobs = [loop.run_in_executor(None, stop.wait, 10) for _ in range(80)]
+    try:
+        assert await voice.async_connect(
+            await station.answer(await voice.async_offer())
+        )
+        await asyncio.sleep(1)
+        report = await voice.async_report()
+        assert report["packets_sent"] >= 40
+    finally:
+        stop.set()
+        await asyncio.gather(*jobs)

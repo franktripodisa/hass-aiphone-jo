@@ -28,7 +28,7 @@ from aiortc import (
 )
 from aiortc.jitterbuffer import JitterBuffer
 from aiortc.mediastreams import MediaStreamError, MediaStreamTrack
-from av import AudioFrame, AudioResampler
+from av import AudioFrame, AudioResampler, CodecContext, Packet
 
 from .vendor.aiphone_jo.sdp import _rename, media_sections
 
@@ -77,7 +77,12 @@ def _one_fingerprint(sdp: str) -> str:
 
 
 class VoiceTrack(MediaStreamTrack):
-    """Continuous audio: the microphone when it speaks, silence otherwise."""
+    """Continuous audio: the microphone when it speaks, silence otherwise.
+
+    It gives encoded packets: aiortc encodes frames in Home Assistant's shared
+    worker threads, where they wait their turn. In a test with those threads
+    busy, most of our packets never left.
+    """
 
     kind = "audio"
 
@@ -88,8 +93,11 @@ class VoiceTrack(MediaStreamTrack):
         self._playing = False
         self._started: float | None = None
         self._count = 0
-        self.frames = 0
         self.voice_frames = 0
+        self._encoder = CodecContext.create("pcm_mulaw", "w")
+        self._encoder.sample_rate = SAMPLE_RATE
+        self._encoder.layout = "mono"
+        self._encoder.format = "s16"
 
     def feed(self, data: bytes) -> None:
         """Add microphone audio (16-bit mono, 8 kHz)."""
@@ -108,7 +116,13 @@ class VoiceTrack(MediaStreamTrack):
         self._playing = False
         return bytes(FRAME_BYTES)
 
-    async def recv(self) -> AudioFrame:
+    def _encode(self, data: bytes) -> bytes:
+        frame = AudioFrame(format="s16", layout="mono", samples=FRAME_SAMPLES)
+        frame.planes[0].update(data)
+        frame.sample_rate = SAMPLE_RATE
+        return b"".join(bytes(packet) for packet in self._encoder.encode(frame))
+
+    async def recv(self) -> Packet:
         """Next 20 ms, in real time."""
         if self.readyState != "live":
             raise MediaStreamError
@@ -120,14 +134,11 @@ class VoiceTrack(MediaStreamTrack):
             self._count += int((now - due) / FRAME_TIME)
         elif due > now:
             await asyncio.sleep(due - now)
-        frame = AudioFrame(format="s16", layout="mono", samples=FRAME_SAMPLES)
-        frame.planes[0].update(self._next())
-        frame.sample_rate = SAMPLE_RATE
-        frame.pts = self._count * FRAME_SAMPLES
-        frame.time_base = fractions.Fraction(1, SAMPLE_RATE)
+        packet = Packet(self._encode(self._next()))
+        packet.pts = packet.dts = self._count * FRAME_SAMPLES
+        packet.time_base = fractions.Fraction(1, SAMPLE_RATE)
         self._count += 1
-        self.frames += 1
-        return frame
+        return packet
 
 
 class StationVoice:

@@ -2,6 +2,12 @@
 
 All notable changes to this integration.
 
+## 0.4.30
+
+- Modified copy, not an upstream release: our voice no longer waits for Home
+  Assistant's shared worker threads, which can hold most of it back while they
+  are busy.
+
 ## 0.4.29
 
 - Modified copy, not an upstream release: once a call is answered, our voice is
