@@ -1,12 +1,13 @@
 """Talk path of an answered call: from the browser's microphone to the station.
 
-The call stream in go2rtc has a WebRTC source,
+Our voice goes to the station over a connection held by :mod:`.voice`, opened
+while the call is answered (``ADD_SND_USER``) and never silent. The microphone
+reaches it through the call stream in go2rtc, which has a WebRTC source,
 ``webrtc:ws://127.0.0.1:<port>/talk/<token>``, served by this module. When a
 consumer of the stream sends audio (a browser microphone, or the preload
 started when the call is answered), go2rtc dials it with an offer whose
-``sendonly`` audio section carries the microphone. That section is sent to the
-station (``ADD_SND_USER``) and the station's answer is merged back into a
-complete answer for go2rtc. Later microphones reuse the same connection.
+``sendonly`` audio section carries the microphone, answered here, locally: the
+station gets a single ``ADD_SND_USER`` per call, however often go2rtc dials.
 
 go2rtc must run on the same host as Home Assistant to reach this endpoint,
 which is the case for the go2rtc server run by Home Assistant.
@@ -28,15 +29,17 @@ from aiohttp import WSMsgType, web
 from .go2rtc import Go2RtcBridge, Go2RtcError
 from .vendor.aiphone_jo import AiphoneJoError
 from .vendor.aiphone_jo.sdp import extract_section
+from .voice import StationVoice
 
 _LOGGER = logging.getLogger(__name__)
 
 SendOffer = Callable[[str], Awaitable[str]]
 
-# Codec of the official application's talk path.
-SEND_CODEC = "PCMU"
-# go2rtc trickles its ICE candidates after the offer; the station needs them
-# in the offer.
+# Codec of the microphone between go2rtc and this module: the one of the station's
+# audio. go2rtc keeps a single codec for a viewer's audio in both directions, so
+# with another one the viewer would not hear the station while talking.
+MICROPHONE_CODEC = "PCMU"
+# go2rtc trickles its ICE candidates after the offer; the answer needs them.
 CANDIDATE_WAIT = 1.0
 CANDIDATE_QUIET = 0.2
 OFFER_TIMEOUT = 10.0
@@ -202,11 +205,9 @@ class TalkPath:
         self._stream = stream
         self.token = secrets.token_urlsafe(16)
         self.source = f"webrtc:{server.url(self.token)}"
-        self._send_offer: SendOffer | None = None
+        self.voice = StationVoice()
+        self._closed = False
         self._lock = asyncio.Lock()
-        # Set once the station answered, or when the preload failed: a
-        # microphone joining later can still open the talk path.
-        self._settled = asyncio.Event()
         self._preload: asyncio.Task[None] | None = None
         self.connected = False
         server.register(self)
@@ -214,28 +215,31 @@ class TalkPath:
     async def async_talk(self, send_offer: SendOffer) -> None:
         """Library callback while answering: open the talk path now.
 
-        The preload makes go2rtc dial the talk source, as a microphone would.
         Failures are logged: the call then goes on without talking.
         """
-        self._send_offer = send_offer
-        self._preload = asyncio.create_task(self._async_preload())
         try:
             async with asyncio.timeout(TALK_TIMEOUT):
-                await self._settled.wait()
+                answer = await send_offer(await self.voice.async_offer())
+                if not await self.voice.async_connect(answer):
+                    _LOGGER.warning("The voice path to the station is slow to open")
         except TimeoutError:
             _LOGGER.warning("The talk path could not be opened in time")
+        except (OSError, ValueError, AiphoneJoError) as err:
+            _LOGGER.warning("Talk path negotiation failed: %s", type(err).__name__)
+        if not self._closed:
+            # Makes go2rtc dial the talk source now, as a microphone would.
+            self._preload = asyncio.create_task(self._async_preload())
 
     async def _async_preload(self) -> None:
         try:
-            await self._bridge.async_preload(self._stream, microphone=SEND_CODEC)
+            await self._bridge.async_preload(self._stream, microphone=MICROPHONE_CODEC)
         except Go2RtcError as err:
-            _LOGGER.warning("The talk path did not connect: %s", err)
-            self._settled.set()
+            _LOGGER.warning("The microphone path did not connect: %s", err)
         else:
             self.connected = True
 
     async def async_handle(self, request: web.Request) -> web.WebSocketResponse:
-        """go2rtc dialled the talk source: negotiate with the station."""
+        """go2rtc dialled the talk source: receive the microphone."""
         socket = web.WebSocketResponse()
         await socket.prepare(request)
         messages: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
@@ -244,10 +248,9 @@ class TalkPath:
             async with self._lock:
                 answer = await self._negotiate(messages)
             await socket.send_json({"type": "webrtc/answer", "value": answer})
-            self._settled.set()
             await reader
-        except (TimeoutError, ValueError, AiphoneJoError) as err:
-            _LOGGER.warning("Talk path negotiation failed: %s", type(err).__name__)
+        except (TimeoutError, ValueError) as err:
+            _LOGGER.warning("Microphone path failed: %s", type(err).__name__)
             await socket.close()
         finally:
             reader.cancel()
@@ -268,8 +271,7 @@ class TalkPath:
                     messages.put_nowait(data)
 
     async def _negotiate(self, messages: asyncio.Queue[dict[str, Any]]) -> str:
-        send_offer = self._send_offer
-        if send_offer is None:
+        if self._closed:
             raise ValueError("No call to talk to")
         offer: str | None = None
         candidates: list[str] = []
@@ -294,15 +296,14 @@ class TalkPath:
             if data.get("type") == "webrtc/candidate" and data.get("value"):
                 candidates.append(str(data["value"]))
         section, restore = extract_section(offer, "audio", direction="sendonly")
-        section = add_candidates(keep_codec(section, SEND_CODEC), candidates)
-        answer = await send_offer(section)
+        section = add_candidates(keep_codec(section, MICROPHONE_CODEC), candidates)
+        answer = await self.voice.async_microphone(section)
         return fill_rejected(offer, restore(answer))
 
     async def async_close(self) -> None:
         """Close the talk path (end of the call)."""
         self._server.unregister(self)
-        self._send_offer = None
-        self._settled.set()
+        self._closed = True
         preload, self._preload = self._preload, None
         if preload is not None:
             preload.cancel()
@@ -310,3 +311,4 @@ class TalkPath:
                 await preload
         with contextlib.suppress(Go2RtcError):
             await self._bridge.async_delete_preload(self._stream)
+        await self.voice.async_close()

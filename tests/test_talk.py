@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from typing import ClassVar
 
 import aiohttp
 import pytest
@@ -11,7 +12,7 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.aiphone_jo import camera as camera_module
 from custom_components.aiphone_jo.const import CONF_CALL_ANSWERING, CONF_CALL_TALK
-from custom_components.aiphone_jo.go2rtc import PLACEHOLDER_SOURCE, Go2RtcBridge
+from custom_components.aiphone_jo.go2rtc import PLACEHOLDER_SOURCE
 from custom_components.aiphone_jo.talk import (
     TalkServer,
     add_candidates,
@@ -24,9 +25,61 @@ from custom_components.aiphone_jo.vendor.aiphone_jo.sdp import (
     media_sections,
 )
 
-from .conftest import ClientHolder, FakeClient, until
+from .conftest import TALK_ANSWER, ClientHolder, FakeClient, until
 from .fake_go2rtc import TALK_CANDIDATE, TALK_OFFER, FakeGo2Rtc
 from .test_call import ANSWER, CALL, HANG_UP, _client, _press, _ring, _session
+
+VOICE_OFFER = "\r\n".join(
+    [
+        "v=0",
+        "o=- 5 5 IN IP4 0.0.0.0",
+        "s=-",
+        "t=0 0",
+        "m=audio 9 UDP/TLS/RTP/SAVPF 0",
+        "a=mid:0",
+        "a=rtpmap:0 PCMU/8000",
+        "a=sendonly",
+        "",
+    ]
+)
+
+
+class FakeVoice:
+    """Stand-in for StationVoice (tested on its own in test_voice)."""
+
+    made: ClassVar[list[FakeVoice]] = []
+    opens = True
+
+    def __init__(self) -> None:
+        self.answers: list[str] = []
+        self.microphones: list[str] = []
+        self.closed = False
+        self.made.append(self)
+
+    async def async_offer(self) -> str:
+        return VOICE_OFFER
+
+    async def async_connect(self, answer: str) -> bool:
+        self.answers.append(answer)
+        return self.opens
+
+    async def async_microphone(self, offer: str) -> str:
+        self.microphones.append(offer)
+        return TALK_ANSWER
+
+    async def async_report(self) -> dict[str, object]:
+        return {"opened": self.opens}
+
+    async def async_close(self) -> None:
+        self.closed = True
+
+
+@pytest.fixture(autouse=True)
+def voice(monkeypatch: pytest.MonkeyPatch) -> list[FakeVoice]:
+    """No real connection to the station."""
+    monkeypatch.setattr(FakeVoice, "made", [])
+    monkeypatch.setattr("custom_components.aiphone_jo.talk.StationVoice", FakeVoice)
+    return FakeVoice.made
 
 
 @pytest.fixture(autouse=True)
@@ -130,8 +183,9 @@ async def test_answer_opens_talk_path(
     talk_entry: MockConfigEntry,
     client_holder: ClientHolder,
     go2rtc: FakeGo2Rtc,
+    voice: list[FakeVoice],
 ) -> None:
-    """Answering sends the microphone section to the station before the pick-up."""
+    """Answering opens our voice to the station before the pick-up, once."""
     client = _client(client_holder)
     await _ring(hass, client)
     await _press(hass, ANSWER)
@@ -148,17 +202,21 @@ async def test_answer_opens_talk_path(
     sources = go2rtc.streams[stream]
     assert sources[0] == PLACEHOLDER_SOURCE
     assert sources[1].startswith("webrtc:ws://127.0.0.1:")
+    assert session.talk_offer == VOICE_OFFER
+    [path] = voice
+    assert path.answers == [TALK_ANSWER]
+    # go2rtc then delivers the microphone here, not to the station.
+    await until(lambda: go2rtc.talk_answers)
     assert go2rtc.preloads == [(stream, "PCMU")]
-    offer = session.talk_offer
-    assert offer is not None
-    [section] = media_sections(offer)
+    [microphone] = path.microphones
+    [section] = media_sections(microphone)
     assert (section.kind, section.direction, section.formats) == (
         "audio",
         "sendonly",
         ("0",),
     )
-    assert f"a={TALK_CANDIDATE}" in offer
-    await until(lambda: go2rtc.talk_answers)
+    assert f"a={TALK_CANDIDATE}" in microphone
+    assert session.steps.count("add_send_audio") == 1
     [answer] = go2rtc.talk_answers
     assert [(s.mid, s.port) for s in media_sections(answer)] == [
         ("0", 0),
@@ -169,6 +227,7 @@ async def test_answer_opens_talk_path(
     assert hass.states.get(CALL).state == "talking"
 
     await _press(hass, HANG_UP)
+    assert path.closed
     assert go2rtc.preloads_deleted == [stream]
     assert stream in go2rtc.deleted
     assert stream not in go2rtc.streams
@@ -208,10 +267,27 @@ async def test_preload_refused_keeps_call(
     client = _client(client_holder)
     await _ring(hass, client)
     await _press(hass, ANSWER)
-    assert "add_send_audio" not in _session(client).steps
+    assert _session(client).steps[-3:] == ["add_send_audio", "reply", "start"]
     assert hass.states.get(CALL).state == "talking"
-    assert "The talk path did not connect" in caplog.text
+    await until(lambda: "The microphone path did not connect" in caplog.text)
     assert "could not be opened in time" not in caplog.text
+
+
+async def test_slow_voice_keeps_call(
+    hass: HomeAssistant,
+    talk_entry: MockConfigEntry,
+    client_holder: ClientHolder,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A voice path that is slow to open does not hold the pick-up back."""
+    monkeypatch.setattr(FakeVoice, "opens", False)
+    client = _client(client_holder)
+    await _ring(hass, client)
+    await _press(hass, ANSWER)
+    assert _session(client).steps[-3:] == ["add_send_audio", "reply", "start"]
+    assert hass.states.get(CALL).state == "talking"
+    assert "The voice path to the station is slow to open" in caplog.text
 
 
 async def test_talk_timeout_keeps_call(
@@ -221,18 +297,19 @@ async def test_talk_timeout_keeps_call(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """If go2rtc never dials the talk source, answering does not wait forever."""
+    """If the station never answers the offer, answering does not wait forever."""
     monkeypatch.setattr("custom_components.aiphone_jo.talk.TALK_TIMEOUT", 0.2)
     hang = asyncio.Event()
 
-    async def preload(*args: object, **kwargs: object) -> None:
+    async def connect(*args: object) -> bool:
         await hang.wait()
+        return True
 
-    monkeypatch.setattr(Go2RtcBridge, "async_preload", preload)
+    monkeypatch.setattr(FakeVoice, "async_connect", connect)
     client = _client(client_holder)
     await _ring(hass, client)
     await _press(hass, ANSWER)
-    assert "add_send_audio" not in _session(client).steps
+    assert _session(client).steps[-2:] == ["reply", "start"]
     assert hass.states.get(CALL).state == "talking"
     assert "The talk path could not be opened in time" in caplog.text
     await _press(hass, HANG_UP)
@@ -288,11 +365,12 @@ async def test_hang_up_while_connecting(
     started = asyncio.Event()
     hang = asyncio.Event()
 
-    async def preload(*args: object, **kwargs: object) -> None:
+    async def connect(*args: object) -> bool:
         started.set()
         await hang.wait()
+        return True
 
-    monkeypatch.setattr(Go2RtcBridge, "async_preload", preload)
+    monkeypatch.setattr(FakeVoice, "async_connect", connect)
     client = _client(client_holder)
     await _ring(hass, client)
     answering = hass.async_create_task(_press(hass, ANSWER))

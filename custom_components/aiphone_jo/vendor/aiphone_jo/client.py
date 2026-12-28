@@ -368,6 +368,11 @@ class MonitorSession(RelaySession):
         self.term_kind = term_kind
 
 
+# Seconds left to another client named by the 25001 to pick up. When we pick up
+# ourselves, the station stops the ringing 0.7 s after the 25001.
+OTHER_PICK_UP_WAIT = 3.0
+
+
 class CallSession(RelaySession):
     """**Experimental**: handling of an incoming call.
 
@@ -386,6 +391,8 @@ class CallSession(RelaySession):
         super().__init__(client, call.cid, call.station_client_id)
         self.call = call
         self.first_answer: bool | None = None
+        # True when the 25001 named another client that did not pick up.
+        self.disputed = False
         self._replied = False
 
     def _require_active(self) -> None:
@@ -420,9 +427,11 @@ class CallSession(RelaySession):
     async def reply(self) -> Message | None:
         """``REPLY`` (24002, RSLT 200) -> ``REP_RCV_NFY`` (25001).
 
-        The 25001 names the first client that answered (``PCLIID``): when it
-        is another phone, the call ends with
-        :attr:`CallEndReason.ANSWERED_ELSEWHERE` and the relay is left.
+        The 25001 names the first client that answered (``PCLIID``). When it is
+        another phone, that phone gets :data:`OTHER_PICK_UP_WAIT` seconds to
+        pick up: the station then stops the ringing (23004) and the call ends
+        with :attr:`CallEndReason.ANSWERED_ELSEWHERE`. Otherwise nobody took the
+        call and we go on: the station accepts or refuses our pick-up (24008).
         """
         self._require_active()
         self._replied = True
@@ -431,7 +440,26 @@ class CallSession(RelaySession):
             first = header(reply).get("PCLIID")
             if isinstance(first, str) and first:
                 self.first_answer = first == self._client.credentials.client_id
+        if self.first_answer is False:
+            await self._wait_other_pick_up()
         return reply
+
+    async def _wait_other_pick_up(self) -> None:
+        named = next(
+            (signal.named for signal in reversed(self.call.signals) if signal.named), "other"
+        )
+        deadline = asyncio.get_running_loop().time() + OTHER_PICK_UP_WAIT
+        while self.active and asyncio.get_running_loop().time() < deadline:
+            await asyncio.sleep(0.05)
+        self._require_active()
+        # Our own pick-up now stops the ringing: its 23004 must not end the call.
+        self.first_answer = None
+        self.disputed = True
+        _LOGGER.warning(
+            "The station named another client first (%s) but it did not pick up: "
+            "answering anyway",
+            named,
+        )
 
     async def _send_talk_offer(self, sdp: str) -> str:
         answer = await self.add_send_audio(sdp)
@@ -590,6 +618,14 @@ class AnswerCall:
             await session.reply()
             if not await session.start():
                 session._require_active()
+                if session.disputed:
+                    # The station keeps the call for the client it named.
+                    self._client._end_call(
+                        session.call,
+                        CallStatus.ANSWERED_ELSEWHERE,
+                        CallEndReason.ANSWERED_ELSEWHERE,
+                    )
+                    raise _call_ended_error(session.call)
                 raise CommandRejectedError(
                     "CALL_STA_REQ was not accepted.", mid=Mid.CALL_STA_REP, rslt=None
                 )
@@ -1440,6 +1476,7 @@ class AiphoneJoClient:
                 _int_or_none(head.get("RSLT")),
                 _text_or_empty(head.get("CLIID")) or None,
                 datetime.now().astimezone(),
+                self._named(call, head) if mid == Mid.REP_RCV_NFY else None,
             )
         )
         del call.signals[:-_MAX_CALL_SIGNALS]
@@ -1465,6 +1502,13 @@ class AiphoneJoClient:
             if engaged is not None:
                 self._detach_session(engaged, SessionEndedBy.STATION)
                 self._spawn(self._answer_engaged_cancel(call, engaged.cor_cli_id))
+                if engaged._replied:
+                    # The 25001 named another client, which did pick up.
+                    _LOGGER.info("The call was picked up on another phone")
+                    self._end_call(
+                        call, CallStatus.ANSWERED_ELSEWHERE, CallEndReason.ANSWERED_ELSEWHERE
+                    )
+                    return
             self._end_call(call, CallStatus.CANCELLED, CallEndReason.CANCELLED_BY_STATION)
         elif mid == Mid.DISCONNECT_REQ:
             self._end_call(call, CallStatus.ENDED, CallEndReason.ENDED_BY_STATION)
@@ -1481,7 +1525,12 @@ class AiphoneJoClient:
         own = self._credentials.client_id
         mid = head.get("MID")
         if mid == Mid.REP_RCV_NFY:
-            # 25001 names the first client that answered.
+            # 25001 names the first client that answered. Once ours is sent, it
+            # is only a claim: the pick-up is what ends the ringing (23004). On
+            # a real JO-1MDW, a 25001 naming another client was followed by the
+            # full unanswered ring (44 s). reply() decides after a short wait.
+            if engaged is not None and engaged._replied:
+                return False
             first = head.get("PCLIID")
             return isinstance(first, str) and bool(first) and first != own
         if mid == Mid.REPLY and head.get("RSLT") == 200:
@@ -1491,6 +1540,22 @@ class AiphoneJoClient:
                 return False
             return isinstance(sender, str) and sender not in ("", own, call.station_client_id)
         return False
+
+    def _named(self, call: IncomingCall, head: dict[str, Any]) -> str:
+        """Who a 25001 names, in words that hold no identifier."""
+        first = _text_or_empty(head.get("PCLIID"))
+        own = self._credentials.client_id
+        if not first:
+            return "nobody"
+        if first == own:
+            return "us"
+        if first == call.station_client_id:
+            return "station"
+        if first.strip().lower() == own.strip().lower():
+            return "us, written differently"
+        if own in first or first in own:
+            return "partly us"
+        return "other"
 
     async def _leave_relay(self, cid: str, cor_cli_id: str) -> None:
         try:

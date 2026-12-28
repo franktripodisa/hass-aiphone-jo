@@ -228,6 +228,7 @@ class CameraMedia:
         self._call_stream: str | None = None
         self._talk_server: TalkServer | None = None
         self._talk: TalkPath | None = None
+        self._last_talk: dict[str, Any] | None = None
         self._watch: asyncio.Task[None] | None = None
         self._stopper: asyncio.Task[None] | None = None
         self._continuous: bool | None = None
@@ -973,6 +974,12 @@ class CameraMedia:
         """Talk-path callback for the call being answered, if any."""
         return self._talk.async_talk if self._talk is not None else None
 
+    async def async_talk_report(self) -> dict[str, Any] | None:
+        """Voice path of the call in progress, else of the last one."""
+        if self._talk is not None:
+            return await self._talk.voice.async_report()
+        return self._last_talk
+
     async def _async_open_talk(self, bridge: Go2RtcBridge) -> TalkPath | None:
         try:
             if self._talk_server is None:
@@ -1013,6 +1020,7 @@ class CameraMedia:
         talk, self._talk = self._talk, None
         if talk is not None:
             await talk.async_close()
+            self._last_talk = await talk.voice.async_report()
         stream, self._call_stream = self._call_stream, None
         bridge = self._bridge
         if stream is not None and bridge is not None:

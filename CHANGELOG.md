@@ -2,6 +2,18 @@
 
 All notable changes to this integration.
 
+## 0.4.29
+
+- Modified copy, not an upstream release: once a call is answered, our voice is
+  sent to the station without interruption, silence included, as phones do. Until
+  now nothing was sent before a browser opened its microphone.
+- The connection that carries our voice is held by the integration, opened once
+  per call; go2rtc delivers the microphone to it locally.
+- When the station names another device as the first to answer, the integration
+  waits for the ringing to actually stop before it gives the call up.
+- Diagnostics: `talk` (states and packet counts of the voice path) and, for each
+  call signal, who it named (us, the station, another device), without any id.
+
 ## 0.4.28
 
 - Modified copy, not an upstream release: a call answered from Home Assistant is

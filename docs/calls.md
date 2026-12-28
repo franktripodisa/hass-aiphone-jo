@@ -100,7 +100,8 @@ the camera offers the microphone in its live view. Requirements:
   local network.
 
 Answer the call, open the camera, then turn the microphone on in the live
-view. If the audio path cannot be opened, the call goes on without it and a
+view. Until then the station gets silence, as from the official app; the
+microphone arrives about half a second later. If the audio path cannot be opened, the call goes on without it and a
 warning is logged.
 
 This feature follows the official app's behaviour but has not been validated

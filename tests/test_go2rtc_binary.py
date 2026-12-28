@@ -458,16 +458,16 @@ async def test_talk_path_through_go2rtc(bridge: Go2RtcBridge) -> None:
         assert "PCMU/8000" in offer
         assert "opus" not in offer
         assert "a=candidate:" in offer
+        # Our voice, silent so far, reaches the station before any microphone.
         async with asyncio.timeout(15):
-            while True:
-                if talk.connected:
-                    break
+            while not talk.connected or await _received_audio(bridge, station) < 50:
                 await asyncio.sleep(0.2)
+        assert (await talk.voice.async_report())["voice_frames"] == 0
 
         async with _viewer(bridge, bridge.call_stream, microphone=True) as received:
             async with asyncio.timeout(15):
                 while True:
-                    if await _received_audio(bridge, station) >= 50:
+                    if (await talk.voice.async_report())["voice_frames"] >= 50:
                         break
                     await asyncio.sleep(0.2)
             await asyncio.sleep(1)

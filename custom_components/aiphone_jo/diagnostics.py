@@ -33,6 +33,7 @@ def _last_call(runtime: Any) -> dict[str, Any] | None:
         # Signaling seen on the call: tells who ended it, and when.
         "signals": [
             {"mid": signal.mid, "rslt": signal.rslt, "at": _iso(signal.at)}
+            | ({"named": signal.named} if getattr(signal, "named", None) else {})
             for signal in call.signals
         ],
     }
@@ -62,6 +63,8 @@ async def async_get_config_entry_diagnostics(
         }
         diagnostics["health"] = runtime.health.as_diagnostics()
         diagnostics["last_call"] = _last_call(runtime)
+        # Voice path to the station: opened, packets sent, who ended it, when.
+        diagnostics["talk"] = await runtime.media.async_talk_report()
         # Without the session ids (they contain the client id).
         diagnostics["sessions"] = session_diagnostics(runtime.client.session_history)
         # Session starts of the cameras: what for, step timings, video or not.

@@ -123,6 +123,8 @@ class CallSignalRecord:
     rslt: Any
     sender: str | None = field(repr=False)
     at: datetime
+    # 25001 only: who it names, without its id ("us", "station", "other"...).
+    named: str | None = None
 
 
 @dataclass(slots=True)
