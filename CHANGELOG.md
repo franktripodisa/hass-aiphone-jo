@@ -2,6 +2,11 @@
 
 All notable changes to this integration.
 
+## 0.4.28
+
+- Modified copy, not an upstream release: a call answered from Home Assistant is
+  no longer dropped when the station stops the ringing (23004) after our answer.
+
 ## 0.4.27
 
 - Update the aiphone-jo library to 0.4.9.

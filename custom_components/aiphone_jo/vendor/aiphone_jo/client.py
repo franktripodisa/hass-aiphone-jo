@@ -1452,6 +1452,16 @@ class AiphoneJoClient:
             else None
         )
         if mid == Mid.CALL_CANCEL_REQ:
+            if (
+                engaged is not None
+                and engaged._replied
+                and engaged.first_answer is not False
+            ):
+                # The station stops the ringing of every phone once one of them
+                # answered. After our own REPLY this is not the end of the call:
+                # CALL_STA_REP (24008) decides, and 23003 ends an answered call.
+                _LOGGER.info("Ringing stopped by the station after our answer: call kept")
+                return
             if engaged is not None:
                 self._detach_session(engaged, SessionEndedBy.STATION)
                 self._spawn(self._answer_engaged_cancel(call, engaged.cor_cli_id))
